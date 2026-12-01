@@ -17,6 +17,20 @@ namespace UT70Dashboard
         private readonly ToolTip _tooltips = new ToolTip();
         private readonly NotifyIcon _taskbarNotifyIcon;
         private readonly TaskbarReadoutForm _taskbarReadout;
+        /// <summary>当前用户的开机自启动设置。</summary>
+        private readonly StartupRegistration _startupRegistration;
+        /// <summary>直接嵌入系统任务栏的电流读数。</summary>
+        private TaskbarWidget _taskbarWidget;
+        /// <summary>窗口显示后允许创建和恢复任务栏读数。</summary>
+        private bool _taskbarWidgetRequested;
+        /// <summary>原有悬浮窗是否因任务栏不可用而自动显示。</summary>
+        private bool _fallbackReadout;
+        /// <summary>下一次尝试恢复任务栏读数的时间。</summary>
+        private long _nextTaskbarAttempt;
+        /// <summary>任务栏读数首次所在显示器的接口标识。</summary>
+        private string _taskbarScreenInterfaceId = String.Empty;
+        /// <summary>接口标识缺失时使用的任务栏显示设备名称。</summary>
+        private string _taskbarScreenDeviceName = String.Empty;
         private TelemetryBuffer _buffer = new TelemetryBuffer();
         private TelemetrySnapshot _snapshot;
         private volatile bool _acceptData;
@@ -25,6 +39,10 @@ namespace UT70Dashboard
         private bool _loadingFrequency, _fullScreen;
         private int _confirmedFrequencyIndex = -1;
         private long _windowTicks = 30L * TimeSpan.TicksPerSecond;
+        /// <summary>进入历史回看前的实时曲线时间跨度。</summary>
+        private long _liveWindowTicks = 30L * TimeSpan.TicksPerSecond;
+        /// <summary>历史回看时固定的窗口结束时间；为空时跟随实时数据。</summary>
+        private DateTime? _reviewEndUtc;
         private long _renderedVersion = -1, _clockSecond, _ratePreviousTotal, _rateStarted;
         private long _readoutVersion = -1, _nextReadoutAt;
         private long _nextCounterReadoutAt;
@@ -34,21 +52,45 @@ namespace UT70Dashboard
         private System.Windows.Forms.Timer _shutdownTimer;
 
         private Label _clockLabel, _headerStateLabel, _chartStateLabel, _chartSummary, _sessionLabel;
-        private Label _whValueLabel, _ahValueLabel, _resistanceValueLabel, _dpValueLabel, _dmValueLabel;
-        private Label _whCaptionLabel, _ahCaptionLabel, _resistanceCaptionLabel, _dpCaptionLabel, _dmCaptionLabel;
+        /// <summary>在同一绘制缓冲中显示能量和电量。</summary>
+        private CumulativeReadout _cumulativeReadout;
+        private Label _resistanceValueLabel, _dpValueLabel, _dmValueLabel;
+        private Label _resistanceCaptionLabel, _dpCaptionLabel, _dmCaptionLabel;
         private Label _hardwareLabel, _serialLabel, _deviceModeLabel, _pinLabel;
         private Label _protocolHeadline, _protocolValues, _protocolDescription;
         private StatusDot _headerDot, _chartDot;
         private ActionButton _connectButton, _fullscreenButton, _monitorButton, _resetButton, _protocolScanButton;
+        /// <summary>显示和切换开机自启动状态。</summary>
+        private ActionButton _startupButton;
         private ActionButton _refreshInfoButton;
         private ActionButton _voltageSelector, _currentSelector, _powerSelector;
+        /// <summary>控制实时曲线中的移动平均线。</summary>
+        private ActionButton _averageSelector;
+        /// <summary>将当前选区放大至整个曲线。</summary>
+        private ActionButton _zoomSelectionButton;
+        /// <summary>将曲线向较早的时间平移。</summary>
+        private ActionButton _panPreviousButton;
+        /// <summary>将曲线向较晚的时间平移。</summary>
+        private ActionButton _panNextButton;
+        /// <summary>结束历史回看并恢复实时曲线。</summary>
+        private ActionButton _returnLiveButton;
         private MetricTile _voltageTile, _currentTile, _powerTile;
         private TelemetryChart _chart;
         private DarkSelector _frequencyCombo, _windowCombo;
         private FlowLayoutPanel _logList;
         private readonly Dictionary<string, ProtocolChip> _protocolChips = new Dictionary<string, ProtocolChip>();
 
-        public DashboardForm()
+        /// <summary>使用用户设置初始化监控窗口。</summary>
+        public DashboardForm() : this(null, null) { }
+
+        /// <summary>使用指定的悬浮窗设置初始化监控窗口。</summary>
+        /// <param name="taskbarSettingsPath">设置文件路径；空字符串表示不持久化。</param>
+        internal DashboardForm(string taskbarSettingsPath) : this(taskbarSettingsPath, null) { }
+
+        /// <summary>使用指定的悬浮窗和开机自启动设置初始化窗口。</summary>
+        /// <param name="taskbarSettingsPath">设置文件路径；空字符串表示不持久化。</param>
+        /// <param name="startupRegistration">自启动设置；为空时使用当前用户的设置。</param>
+        internal DashboardForm(string taskbarSettingsPath, StartupRegistration startupRegistration)
         {
             Text = "UT70 Power Lab | 实时监控";
             ShowInTaskbar = true;
@@ -61,16 +103,25 @@ namespace UT70Dashboard
             DoubleBuffered = true;
             KeyPreview = true;
             _device = new ATKUT70();
-            _taskbarReadout = new TaskbarReadoutForm();
-            _taskbarNotifyIcon = new NotifyIcon { Icon = SystemIcons.Application, Text = "UT70 Power Lab" };
+            /** 默认管理当前程序和当前 Windows 用户的启动项。 */
+            _startupRegistration = startupRegistration ?? new StartupRegistration();
+            /** 默认读取用户设置，检查程序可使用独立设置路径。 */
+            _taskbarReadout = taskbarSettingsPath == null ? new TaskbarReadoutForm() : new TaskbarReadoutForm(taskbarSettingsPath);
+            /** 从可执行文件提取主窗口图标，未找到时使用系统默认图标。 */
+            Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+            /** 通知区域与主窗口共用相同的应用图标。 */
+            _taskbarNotifyIcon = new NotifyIcon { Icon = this.Icon, Text = "UT70 Power Lab" };
             _taskbarNotifyIcon.MouseDoubleClick += delegate
             {
-                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                Show(); Activate();
-                ShowTaskbarReadout();
+                /** 双击通知区域图标时恢复主窗口。 */
+                ShowDashboardWindow();
+                /** 未能嵌入任务栏时继续提供原有悬浮窗。 */
+                if (_taskbarWidget == null || !_taskbarWidget.IsEmbedded) ShowTaskbarReadout();
             };
             SubscribeDeviceEvents();
             BuildDashboard();
+            /** 界面建立后读取已经保存的自启动状态。 */
+            RefreshStartupButton();
             _clockTimer = new System.Windows.Forms.Timer { Interval = 50 };
             _clockTimer.Tick += OnRefreshTick;
             _clockTimer.Start();
@@ -82,7 +133,10 @@ namespace UT70Dashboard
                 Rectangle area = Screen.FromControl(this).WorkingArea;
                 Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
                 Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
-                ShowTaskbarReadout();
+                /** 优先将电流直接显示在系统任务栏。 */
+                _taskbarWidgetRequested = true;
+                /** 首次创建失败时自动回退到原有悬浮窗。 */
+                EnsureTaskbarWidget(DateTime.UtcNow.Ticks / TimeSpan.TicksPerSecond);
                 AppendLog("正在自动连接 UT70…", Theme.Amber);
                 OnConnectClick(this, EventArgs.Empty);
             };
@@ -108,6 +162,73 @@ namespace UT70Dashboard
             _device.FastChargeDescEvent += OnFastChargeDescription;
         }
 
+        /// <summary>根据实际启动项刷新顶部开关。</summary>
+        private void RefreshStartupButton()
+        {
+            try
+            {
+                /** 从注册表读取当前用户的自启动状态。 */
+                ShowStartupState(_startupRegistration.IsEnabled());
+                /** 读取成功后允许用户切换。 */
+                _startupButton.Enabled = true;
+            }
+            catch (Exception error)
+            {
+                /** 注册表不可访问时保留程序运行并禁用错误的操作。 */
+                _startupButton.Enabled = false;
+                /** 清除可能过期的高亮状态。 */
+                _startupButton.Accent = false;
+                /** 直接提示自启动设置不可用。 */
+                _startupButton.Text = "自启不可用";
+                /** 在提示中保留具体错误以便排查。 */
+                _tooltips.SetToolTip(_startupButton, "无法读取开机自启动设置：" + error.Message);
+                /** 在设备活动区域记录读取失败。 */
+                AppendLog("无法读取开机自启动设置：" + error.Message, Theme.Amber);
+            }
+        }
+
+        /// <summary>显示当前用户的开机自启动状态。</summary>
+        /// <param name="enabled">当前是否已开启自启动。</param>
+        private void ShowStartupState(bool enabled)
+        {
+            /** 使用按钮颜色表示开启状态。 */
+            _startupButton.Accent = enabled;
+            /** 通过文字明确显示开启或关闭。 */
+            _startupButton.Text = enabled ? "开机自启：开" : "开机自启：关";
+            /** 为辅助技术提供按钮状态与操作说明。 */
+            _startupButton.AccessibleDescription = enabled ? "已开启，点击关闭" : "已关闭，点击开启";
+            /** 说明登录当前 Windows 账户后的行为。 */
+            _tooltips.SetToolTip(_startupButton, enabled
+                ? "登录当前 Windows 账户时自动运行；点击关闭"
+                : "登录当前 Windows 账户时自动运行；点击开启");
+        }
+
+        /// <summary>切换当前用户的开机自启动设置。</summary>
+        /// <param name="sender">触发操作的按钮。</param>
+        /// <param name="e">按钮事件参数。</param>
+        private void OnStartupClick(object sender, EventArgs e)
+        {
+            try
+            {
+                /** 重新读取注册表，兼容程序运行期间发生的外部修改。 */
+                bool enabled = !_startupRegistration.IsEnabled();
+                /** 只修改本程序对应的启动项。 */
+                _startupRegistration.SetEnabled(enabled);
+                /** 设置成功后更新按钮状态。 */
+                ShowStartupState(enabled);
+                /** 在活动区域提示操作结果。 */
+                AppendLog(enabled ? "已开启开机自启动" : "已关闭开机自启动", Theme.Muted);
+            }
+            catch (Exception error)
+            {
+                /** 设置失败后重新读取真实状态。 */
+                RefreshStartupButton();
+                /** 明确告诉用户设置未能完成。 */
+                MessageBox.Show(this, "无法修改开机自启动设置：\r\n" + error.Message,
+                    "开机自启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         private void UnsubscribeDeviceEvents()
         {
             _device.ReceCVDataEvent -= OnReceiveData;
@@ -127,6 +248,10 @@ namespace UT70Dashboard
             if (updateStatus)
             {
                 _clockSecond = second;
+                /** 任务栏重启后自动恢复读数，避免永久消失。 */
+                if (_taskbarWidgetRequested) EnsureTaskbarWidget(second);
+                /** 悬浮窗可见时也跟随原目标显示器的离线与恢复。 */
+                if (_taskbarReadout.Visible) _taskbarReadout.RestorePreferredScreenIfNeeded();
                 _clockLabel.Text = now.ToLocalTime().ToString("MM.dd  HH:mm:ss");
                 double elapsed = (Stopwatch.GetTimestamp() - _rateStarted) / (double)Stopwatch.Frequency;
                 long total = _buffer.Total;
@@ -142,9 +267,13 @@ namespace UT70Dashboard
             if (_renderedVersion != _buffer.Version)
             {
                 // 接收线程只入缓冲，曲线最多每秒刷新 20 次。
-                _snapshot = _buffer.Capture(now, _windowTicks, _chart.Metric, Math.Max(200, _chart.Width * 2));
+                /** 关闭平均线时跳过对应计算，开启后按当前指标重新生成。 */
+                _snapshot = _buffer.Capture(_reviewEndUtc ?? now, _windowTicks, _chart.Metric,
+                    Math.Max(200, _chart.Width * 2), _chart.ShowAverage);
                 _renderedVersion = _snapshot.Version;
                 _chart.SetData(_snapshot);
+                /** 根据是否有数据更新历史浏览按钮。 */
+                UpdateChartNavigation();
                 ChartSample latest = _snapshot.Latest;
                 if (latest != null)
                 {
@@ -174,7 +303,8 @@ namespace UT70Dashboard
                         (_snapshot.Rejected > 0 ? " · 无效 " + _snapshot.Rejected : ""));
                 }
             }
-            string chartSummary = FormatWindowDuration(_windowTicks) + "窗口  ·  时间基准：接收时间";
+            string chartSummary = (_reviewEndUtc.HasValue ? "回看 · " : "") +
+                FormatWindowDuration(_windowTicks) + "窗口  ·  接收时间";
             if (_chartSummary.Text != chartSummary) _chartSummary.Text = chartSummary;
             UpdateFreshness(now);
         }
@@ -194,9 +324,8 @@ namespace UT70Dashboard
         {
             if (timestamp < _nextCounterReadoutAt) return;
             _nextCounterReadoutAt = timestamp + Stopwatch.Frequency / 2;
-            // 只节流可见标签；原始样本仍完整写入缓冲并参与峰值统计。
-            UpdateReadout(_whValueLabel, _whCaptionLabel, "能量", latest.Wh, "Wh");
-            UpdateReadout(_ahValueLabel, _ahCaptionLabel, "电量", latest.Ah, "Ah");
+            // 只节流可见读数；原始样本仍完整写入缓冲并参与峰值统计。
+            _cumulativeReadout.SetReadings(latest.Wh, latest.Ah);
             UpdateTaskbarMeasurementSummary(latest);
         }
 
@@ -207,14 +336,81 @@ namespace UT70Dashboard
             string title = "UT70 | I:" + current.Text + " | Ah:" + charge.Text;
             if (Text != title) Text = title;
             _taskbarReadout.SetReadings(current.Text, charge.Text);
-            string tooltip = "电流 " + current.Text + " | 电量 " + charge.Text;
-            if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 63);
-            if (_taskbarNotifyIcon.Text != tooltip) _taskbarNotifyIcon.Text = tooltip;
+            /** 同步任务栏内的实时电流和累计电量。 */
+            if (_taskbarWidget != null && !_taskbarWidget.IsDisposed) _taskbarWidget.SetReadings(current.Text, charge.Text);
+        }
+
+        /// <summary>恢复 UT70 主窗口。</summary>
+        private void ShowDashboardWindow()
+        {
+            /** 最小化时先恢复窗口。 */
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            /** 显示主窗口。 */
+            Show();
+            /** 将主窗口切换到前台。 */
+            Activate();
         }
 
         private void ShowTaskbarReadout()
         {
             _taskbarReadout.ShowAboveTaskbar(Screen.FromControl(this).WorkingArea);
+        }
+
+        /// <summary>通过任务栏菜单主动显示原有悬浮窗。</summary>
+        private void ShowFloatingReadout()
+        {
+            /** 用户主动打开的悬浮窗不属于自动回退。 */
+            _fallbackReadout = false;
+            /** 显示原有悬浮窗。 */
+            ShowTaskbarReadout();
+        }
+
+        /// <summary>创建任务栏读数并在任务栏重启后恢复。</summary>
+        /// <param name="second">当前 UTC 秒数，用于限制重试频率。</param>
+        private void EnsureTaskbarWidget(long second)
+        {
+            /** 目标任务栏已恢复且当前宿主迁移时需要重新附着。 */
+            if (_taskbarWidget != null &&
+                _taskbarWidget.IsUsableOnPreferredScreen(_taskbarScreenInterfaceId, _taskbarScreenDeviceName)) return;
+            /** 限制重试频率，避免任务栏不可用时频繁创建窗口。 */
+            if (second < _nextTaskbarAttempt) return;
+            /** 五秒后才允许下一次尝试。 */
+            _nextTaskbarAttempt = second + 5;
+            /** 释放任务栏重启前失效的窗口。 */
+            if (_taskbarWidget != null) _taskbarWidget.Dispose();
+            /** 在系统任务栏创建读数窗口。 */
+            _taskbarWidget = TaskbarWidget.TryCreate(Handle, ShowDashboardWindow, ShowFloatingReadout,
+                _taskbarScreenInterfaceId, _taskbarScreenDeviceName);
+            /** 创建成功后同步已有读数。 */
+            if (_taskbarWidget != null)
+            {
+                /** 仅首次成功时记录目标，临时回退不能覆盖原显示器。 */
+                if (String.IsNullOrEmpty(_taskbarScreenInterfaceId) && String.IsNullOrEmpty(_taskbarScreenDeviceName))
+                {
+                    /** 获取任务栏最初所在的显示器。 */
+                    Screen screen = _taskbarWidget.TaskbarScreen;
+                    /** 保存可跨显示器编号变化匹配的接口标识。 */
+                    _taskbarScreenInterfaceId = TaskbarWidget.GetScreenInterfaceIdentifier(screen);
+                    /** 接口标识缺失时保留显示设备名称作为兼容回退。 */
+                    _taskbarScreenDeviceName = screen.DeviceName;
+                }
+                /** 继续显示现有电流和累计电量。 */
+                _taskbarWidget.SetReadings(_taskbarReadout.CurrentText, _taskbarReadout.ChargeText);
+                /** 仅隐藏因任务栏不可用而自动打开的悬浮窗。 */
+                if (_fallbackReadout) _taskbarReadout.Hide();
+                /** 清除自动回退标记。 */
+                _fallbackReadout = false;
+                /** 数据有效性将在本次刷新中同步。 */
+                return;
+            }
+            /** 嵌入失败时保留原有悬浮窗作为可用的回退显示。 */
+            if (!_taskbarReadout.Visible)
+            {
+                /** 标记该窗口为自动回退。 */
+                _fallbackReadout = true;
+                /** 显示原有悬浮窗。 */
+                ShowTaskbarReadout();
+            }
         }
 
         private void OnChartWindowScroll(int direction)
@@ -225,18 +421,118 @@ namespace UT70Dashboard
                 scaledTicks <= 1 ? 1 : (long)Math.Round(scaledTicks);
             if (nextTicks == _windowTicks) return;
             _windowTicks = nextTicks;
+            /** 实时模式下记住窗口长度，供结束回看后恢复。 */
+            if (!_reviewEndUtc.HasValue) _liveWindowTicks = nextTicks;
             _renderedVersion = -1;
-
-            int presetIndex = nextTicks == 10L * TimeSpan.TicksPerSecond ? 0 :
-                nextTicks == 30L * TimeSpan.TicksPerSecond ? 1 :
-                nextTicks == 60L * TimeSpan.TicksPerSecond ? 2 : -1;
-            if (presetIndex >= 0) _windowCombo.SelectedIndex = presetIndex;
-            else _windowCombo.SetCustomText(FormatWindowDuration(nextTicks));
+            /** 时间范围变化后清除旧选区。 */
+            ClearChartSelection();
+            /** 同步预设选择器和自定义时长。 */
+            UpdateChartWindowSelector();
         }
 
         private void OnChartRangeSelected(DateTime startUtc, DateTime endUtc, ChartMetric metric)
         {
             _chart.SetRangeStatistics(_buffer.CalculateRangeStatistics(startUtc, endUtc, metric));
+            /** 任何非空时间范围都可以放大查看。 */
+            _zoomSelectionButton.Enabled = endUtc > startUtc;
+        }
+
+        /// <summary>根据当前时间跨度同步预设选择器。</summary>
+        private void UpdateChartWindowSelector()
+        {
+            /** 识别三个常用时间跨度。 */
+            int presetIndex = _windowTicks == 10L * TimeSpan.TicksPerSecond ? 0 :
+                _windowTicks == 30L * TimeSpan.TicksPerSecond ? 1 :
+                _windowTicks == 60L * TimeSpan.TicksPerSecond ? 2 : -1;
+            /** 与预设完全一致时显示对应预设。 */
+            if (presetIndex >= 0) _windowCombo.SelectedIndex = presetIndex;
+            /** 其他跨度显示为自定义时长。 */
+            else _windowCombo.SetCustomText(FormatWindowDuration(_windowTicks));
+        }
+
+        /// <summary>清除图表选区并关闭选区放大按钮。</summary>
+        private void ClearChartSelection()
+        {
+            /** 清除图表上的选区和统计。 */
+            _chart.ClearSelection();
+            /** 没有选区时不能重复放大。 */
+            _zoomSelectionButton.Enabled = false;
+        }
+
+        /// <summary>将鼠标选择的时间区间放大至整个绘图区。</summary>
+        private void ZoomSelectedChartRange()
+        {
+            /** 读取拖选时计算的实际时间边界。 */
+            RangeStatistics selection = _chart.SelectedStatistics;
+            /** 无有效选区时保持当前曲线。 */
+            if (selection == null || selection.EndUtc <= selection.StartUtc) return;
+            /** 按选区宽度设置历史窗口。 */
+            _windowTicks = (selection.EndUtc - selection.StartUtc).Ticks;
+            /** 固定窗口结束时间，避免新样本推动历史区间。 */
+            _reviewEndUtc = selection.EndUtc;
+            /** 放大后移除旧选区。 */
+            ClearChartSelection();
+            /** 同步窗口时长显示。 */
+            UpdateChartWindowSelector();
+            /** 即使没有新样本也立即刷新图表。 */
+            _renderedVersion = -1;
+            /** 更新浏览及返回实时按钮。 */
+            UpdateChartNavigation();
+        }
+
+        /// <summary>向较早或较晚时间平移当前曲线窗口。</summary>
+        /// <param name="direction">负数向过去，正数向现在移动。</param>
+        private void PanChartWindow(int direction)
+        {
+            /** 没有快照或没有移动方向时无需处理。 */
+            if (_snapshot == null || direction == 0) return;
+            /** 以半个窗口为每次平移距离。 */
+            long step = Math.Max(1, _windowTicks / 2);
+            /** 以当前显示的窗口终点作为平移基准。 */
+            long current = (_reviewEndUtc ?? _snapshot.EndUtc).Ticks;
+            /** 不允许平移到当前时刻之后。 */
+            long latest = DateTime.UtcNow.Ticks;
+            /** 保证窗口起点仍在 DateTime 可表示范围内。 */
+            long earliest = Math.Min(_windowTicks, latest);
+            /** 向过去移动时防止减法超出时间边界。 */
+            long target = direction < 0 ? Math.Max(earliest, current - Math.Min(current, step)) :
+                current >= latest - Math.Min(latest, step) ? latest : current + step;
+            /** 从实时状态向过去移动后进入固定回看。 */
+            _reviewEndUtc = new DateTime(target, DateTimeKind.Utc);
+            /** 时间范围改变时清除旧选区。 */
+            ClearChartSelection();
+            /** 下一次刷新按新位置生成曲线。 */
+            _renderedVersion = -1;
+            /** 显示可用的历史浏览操作。 */
+            UpdateChartNavigation();
+        }
+
+        /// <summary>结束历史回看并恢复进入回看前的实时窗口长度。</summary>
+        private void ReturnChartToLive()
+        {
+            /** 清除固定的历史结束时间。 */
+            _reviewEndUtc = null;
+            /** 恢复用户此前选择的实时窗口长度。 */
+            _windowTicks = _liveWindowTicks;
+            /** 清除历史选区。 */
+            ClearChartSelection();
+            /** 同步时间选择器。 */
+            UpdateChartWindowSelector();
+            /** 下一次刷新重新跟随当前时间。 */
+            _renderedVersion = -1;
+            /** 更新导航按钮状态。 */
+            UpdateChartNavigation();
+        }
+
+        /// <summary>根据数据和回看状态更新图表导航按钮。</summary>
+        private void UpdateChartNavigation()
+        {
+            /** 有可绘制的会话数据时允许向过去浏览。 */
+            _panPreviousButton.Enabled = _snapshot != null && _snapshot.Latest != null;
+            /** 固定历史窗口后允许向较晚时间浏览。 */
+            _panNextButton.Enabled = _reviewEndUtc.HasValue;
+            /** 仅在回看时提供返回实时操作。 */
+            _returnLiveButton.Enabled = _reviewEndUtc.HasValue;
         }
 
         private static string FormatWindowDuration(long ticks)
@@ -254,16 +550,32 @@ namespace UT70Dashboard
         private void UpdateFreshness(DateTime now)
         {
             string state;
+            /** 悬浮窗只在数据新鲜时显示电流，其他情况显示连接状态。 */
+            string readoutStatus;
             Color color;
-            if (_connectionBusy) { state = "正在连接或断开…"; color = Theme.Amber; }
-            else if (!_connected) { state = "离线 · 保留最后读数"; color = Theme.Muted; }
-            else if (_snapshot == null || _snapshot.Latest == null) { state = "已连接 · 等待数据"; color = Theme.Amber; }
+            if (_connectionBusy) { state = "正在连接或断开…"; readoutStatus = "连接处理中"; color = Theme.Amber; }
+            else if (!_connected) { state = "离线 · 保留最后读数"; readoutStatus = "未连接"; color = Theme.Muted; }
+            else if (_snapshot == null || _snapshot.Latest == null) { state = "已连接 · 等待数据"; readoutStatus = "等待数据"; color = Theme.Amber; }
             else
             {
                 double age = Math.Max(0, (now - _snapshot.Latest.TimeUtc).TotalSeconds);
                 state = age > 2 ? "数据超时 · " + age.ToString("0") + " 秒" : "实时 · " + _receiveRate.ToString("0") + " SPS";
+                /** 超时后不再将历史电流显示为当前值。 */
+                readoutStatus = age > 2 ? "数据超时" : String.Empty;
                 color = age > 2 ? Theme.Amber : Theme.Cyan;
             }
+            /** 悬浮窗与托盘提示共用相同的数据有效状态。 */
+            _taskbarReadout.SetStatus(readoutStatus);
+            /** 系统任务栏读数使用相同的数据有效状态。 */
+            if (_taskbarWidget != null && !_taskbarWidget.IsDisposed) _taskbarWidget.SetStatus(readoutStatus);
+            /** 在线时保留完整测量值，离线或超时时显示状态。 */
+            string tooltip = readoutStatus.Length == 0
+                ? "电流 " + _taskbarReadout.CurrentText + " | 电量 " + _taskbarReadout.ChargeText
+                : "UT70 · " + readoutStatus;
+            /** Windows 通知图标提示文本最多接受 63 个字符。 */
+            if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 63);
+            /** 内容不变时不重复更新系统通知区域。 */
+            if (_taskbarNotifyIcon.Text != tooltip) _taskbarNotifyIcon.Text = tooltip;
             _chartStateLabel.Text = state;
             _chartStateLabel.ForeColor = color;
             _chartDot.DotColor = color;
@@ -446,7 +758,13 @@ namespace UT70Dashboard
 
         private void OnResetCounters(object sender, EventArgs e)
         {
-            RunDeviceAction("重置累计", delegate { _device.ResteAH(); }, delegate
+            RunDeviceAction("重置累计", delegate
+            {
+                /** 发送清零命令前记录边界，避免选区跨越清零时误算。 */
+                _buffer.MarkCounterReset();
+                /** 向仪表发送累计电量和能量清零命令。 */
+                _device.ResteAH();
+            }, delegate
             {
                 _buffer.ResetPeaks();
                 AppendLog("已发送电量与能量计数重置命令", Theme.Amber);
@@ -512,13 +830,16 @@ namespace UT70Dashboard
             lock (_infoReplyLock) Array.Clear(_infoReplyVersions, 0, _infoReplyVersions.Length);
             _buffer = new TelemetryBuffer();
             _snapshot = null; _renderedVersion = -1;
+            /** 新的测量会话从实时视图开始。 */
+            ReturnChartToLive();
             _readoutVersion = -1; _nextReadoutAt = 0;
             _nextCounterReadoutAt = 0;
             _receiveRate = 0; _ratePreviousTotal = 0; _rateStarted = Stopwatch.GetTimestamp();
             _chart.Clear(); _chart.SetEmptyHint("已连接后自动显示测量曲线");
             _voltageTile.Clear(); _currentTile.Clear(); _powerTile.Clear();
-            _whValueLabel.Text = _ahValueLabel.Text = _resistanceValueLabel.Text = _dpValueLabel.Text = _dmValueLabel.Text = "--.---";
-            _whCaptionLabel.Text = "能量 / Wh"; _ahCaptionLabel.Text = "电量 / Ah";
+            /** 同时清除累计能量和电量的显示。 */
+            _cumulativeReadout.Clear();
+            _resistanceValueLabel.Text = _dpValueLabel.Text = _dmValueLabel.Text = "--.---";
             _resistanceCaptionLabel.Text = "阻值 / Ω";
             _dpCaptionLabel.Text = "D+ / V"; _dmCaptionLabel.Text = "D− / V";
             _serialLabel.Text = "SN  —"; _hardwareLabel.Text = "硬件  —";
@@ -536,6 +857,8 @@ namespace UT70Dashboard
             Text = "UT70 Power Lab | 实时监控";
             _taskbarNotifyIcon.Text = "UT70 Power Lab";
             _taskbarReadout.SetReadings("-- A", "-- Ah");
+            /** 连接新设备时清除任务栏中的旧电流。 */
+            if (_taskbarWidget != null && !_taskbarWidget.IsDisposed) _taskbarWidget.SetReadings("-- A", "-- Ah");
             foreach (ProtocolChip chip in _protocolChips.Values) { chip.Active = false; chip.Failed = false; }
         }
 
@@ -568,11 +891,11 @@ namespace UT70Dashboard
         {
             if (_logList == null || _logList.IsDisposed) return;
             Panel row = new Panel { Height = 23, BackColor = Theme.Surface, Margin = Padding.Empty };
-            Label time = Ui.Label(DateTime.Now.ToString("HH:mm:ss"), 7.5F, Theme.Faint, FontStyle.Regular);
+            Label time = Ui.Label(DateTime.Now.ToString("HH:mm:ss"), 8.5F, Theme.Faint, FontStyle.Regular);
             time.Location = new Point(0, 3);
-            Label text = Ui.Label(message.Replace("\r", " ").Replace("\n", " "), 8F, color, FontStyle.Regular);
+            Label text = Ui.Label(message.Replace("\r", " ").Replace("\n", " "), 9F, color, FontStyle.Regular);
             text.AutoSize = false; text.AutoEllipsis = true;
-            text.Bounds = new Rectangle(58, 3, 150, 20);
+            text.Bounds = new Rectangle(66, 3, 150, 20);
             text.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
             _tooltips.SetToolTip(text, message);
             row.Controls.Add(time); row.Controls.Add(text);
@@ -591,7 +914,7 @@ namespace UT70Dashboard
             foreach (Control row in _logList.Controls)
             {
                 row.Width = Math.Max(120, _logList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2);
-                if (row.Controls.Count > 1) row.Controls[1].Width = Math.Max(50, row.Width - 61);
+                if (row.Controls.Count > 1) row.Controls[1].Width = Math.Max(50, row.Width - 69);
             }
         }
 
@@ -604,6 +927,8 @@ namespace UT70Dashboard
                 _closing = true; WakeDeviceInfoWaiters(); _clockTimer.Stop(); UnsubscribeDeviceEvents();
                 _taskbarNotifyIcon.Visible = false;
                 _taskbarReadout.Hide();
+                /** 关闭过程中释放任务栏读数，避免定时器重新显示窗口。 */
+                if (_taskbarWidget != null && !_taskbarWidget.IsDisposed) _taskbarWidget.Dispose();
                 if (!_connected && !_connectionBusy && !_commandBusy) return;
                 SetControlAvailability();
                 // 断开操作移到后台，关闭窗口最多等待 1.5 秒。
@@ -629,6 +954,8 @@ namespace UT70Dashboard
                 if (_shutdownTimer != null) _shutdownTimer.Dispose();
                 if (_taskbarNotifyIcon != null) _taskbarNotifyIcon.Dispose();
                 if (_taskbarReadout != null) _taskbarReadout.Dispose();
+                /** 程序退出时释放任务栏子窗口。 */
+                if (_taskbarWidget != null) _taskbarWidget.Dispose();
                 _tooltips.Dispose();
                 if (_device != null) UnsubscribeDeviceEvents();
             }

@@ -9,7 +9,7 @@ foreach ($name in @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'Syst
     $arguments += '/reference:' + (Join-Path $frameworkPath $name)
 }
 $arguments += '/reference:' + (Join-Path $taskRoot 'ATK_UT70DLL.dll')
-foreach ($name in @('DashboardForm.cs', 'DashboardDeviceInfo.cs', 'DashboardLayout.cs', 'DashboardControls.cs', 'TelemetryChart.cs', 'TelemetryBuffer.cs', 'DisplayUnits.cs', 'checks\DashboardChecks.cs')) {
+foreach ($name in @('DashboardForm.cs', 'DashboardDeviceInfo.cs', 'DashboardLayout.cs', 'DashboardControls.cs', 'TaskbarWidget.cs', 'StartupRegistration.cs', 'TelemetryChart.cs', 'TelemetryBuffer.cs', 'DisplayUnits.cs', 'checks\DashboardChecks.cs', 'checks\TaskbarScreenChecks.cs')) {
     $arguments += Join-Path $taskRoot $name
 }
 & (Join-Path $frameworkPath 'csc.exe') @arguments

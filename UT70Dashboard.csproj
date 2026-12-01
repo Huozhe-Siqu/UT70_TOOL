@@ -9,6 +9,8 @@
     <AssemblyName>UT70Dashboard</AssemblyName>
     <TargetFrameworkVersion>v4.0</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
+    <!-- 将应用图标嵌入可执行文件。 -->
+    <ApplicationIcon>UT70Dashboard.ico</ApplicationIcon>
     <PlatformTarget>x64</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>
     <CodePage>65001</CodePage>
@@ -44,10 +46,14 @@
     <Compile Include="DashboardDeviceInfo.cs" />
     <Compile Include="DashboardLayout.cs" />
     <Compile Include="DashboardControls.cs" />
+    <Compile Include="TaskbarWidget.cs" />
+    <Compile Include="StartupRegistration.cs" />
     <Compile Include="TelemetryBuffer.cs" />
     <Compile Include="TelemetryChart.cs" />
     <Compile Include="DisplayUnits.cs" />
     <None Include="App.config" />
+    <!-- 在项目中包含应用图标源文件。 -->
+    <None Include="UT70Dashboard.ico" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

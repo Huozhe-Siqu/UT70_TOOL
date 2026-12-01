@@ -1,4 +1,4 @@
-param([switch]$IfNeeded)
+﻿param([switch]$IfNeeded)
 
 $ErrorActionPreference = 'Stop'
 $taskRoot = $PSScriptRoot
@@ -6,9 +6,12 @@ $frameworkPath = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $frameworkPath 'csc.exe'
 $outputPath = Join-Path $taskRoot 'bin\Release'
 $outputExe = Join-Path $outputPath 'UT70Dashboard.exe'
-$sourceNames = @('Program.cs', 'DashboardForm.cs', 'DashboardDeviceInfo.cs', 'DashboardLayout.cs', 'DashboardControls.cs', 'TelemetryBuffer.cs', 'TelemetryChart.cs', 'DisplayUnits.cs')
+## 使用相同的图标文件进行编译和增量构建检查。
+$iconPath = Join-Path $taskRoot 'UT70Dashboard.ico'
+$sourceNames = @('Program.cs', 'DashboardForm.cs', 'DashboardDeviceInfo.cs', 'DashboardLayout.cs', 'DashboardControls.cs', 'TaskbarWidget.cs', 'StartupRegistration.cs', 'TelemetryBuffer.cs', 'TelemetryChart.cs', 'DisplayUnits.cs')
 $sourcePaths = @($sourceNames | ForEach-Object { Join-Path $taskRoot $_ })
-$inputs = $sourcePaths + @((Join-Path $taskRoot 'ATK_UT70DLL.dll'), (Join-Path $taskRoot 'App.config'), $PSCommandPath)
+## 图标文件变化时重新编译程序。
+$inputs = $sourcePaths + @((Join-Path $taskRoot 'ATK_UT70DLL.dll'), (Join-Path $taskRoot 'App.config'), $iconPath, $PSCommandPath)
 
 try {
     if ($IfNeeded -and (Test-Path -LiteralPath $outputExe)) {
@@ -21,7 +24,8 @@ try {
     $stagingPath = Join-Path $taskRoot 'bin\.build'
     New-Item -ItemType Directory -Path $stagingPath, $outputPath -Force | Out-Null
     $stagingExe = Join-Path $stagingPath 'UT70Dashboard.exe'
-    $arguments = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001', ('/out:' + $stagingExe))
+    ## 将图标嵌入生成的可执行文件。
+    $arguments = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001', ('/win32icon:' + $iconPath), ('/out:' + $stagingExe))
     foreach ($reference in @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll')) {
         $arguments += '/reference:' + (Join-Path $frameworkPath $reference)
     }
